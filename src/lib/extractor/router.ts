@@ -2,6 +2,7 @@ import { Readability } from '@mozilla/readability';
 import mammoth from 'mammoth';
 import JSZip from 'jszip';
 import { scoreHeuristic, estimateTokens } from '../analyser';
+import { extractPdfText } from './pdf';
 
 export interface SourceUnit {
   id: string;
@@ -23,7 +24,7 @@ export interface SourceUnit {
   children?: SourceUnit[];
 }
 
-function finalize(unit: Omit<SourceUnit, 'id' | 'importance'> & { importance?: number }): SourceUnit {
+export function finalize(unit: Omit<SourceUnit, 'id' | 'importance'> & { importance?: number }): SourceUnit {
   const withTokens = {
     ...unit,
     metadata: {
@@ -126,19 +127,53 @@ export async function processFile(file: File): Promise<SourceUnit> {
   if (ext === 'zip') return extractZip(file);
   if (ext === 'docx') return extractDocx(file);
 
-  if (ext === 'pdf') {
-    return finalize({
-      name,
-      type: 'document',
-      content: `[PDF: ${name}]`,
-      metadata: {
-        originalSize: size,
-        extractedTokens: 0,
-        isBinary: true,
-        warning: 'PDF text extraction is not yet supported. Convert to text or paste content manually.',
-      },
-      importance: 0.3,
-    });
+  if (ext === 'pdf' || file.type === 'application/pdf') {
+    try {
+      const { content, pageCount, isScanned } = await extractPdfText(file);
+      if (isScanned) {
+        return finalize({
+          name,
+          type: 'document',
+          content: `[PDF: ${name}, ${pageCount} page(s) — scanned or no extractable text]`,
+          metadata: {
+            originalSize: size,
+            extractedTokens: 0,
+            pageCount,
+            isBinary: true,
+            warning:
+              'This PDF appears to be scanned or image-based. Text could not be extracted. Attach directly to the LLM.',
+          },
+          importance: 0.3,
+        });
+      }
+
+      return finalize({
+        name,
+        type: 'document',
+        content,
+        metadata: {
+          originalSize: size,
+          extractedTokens: 0,
+          pageCount,
+        },
+      });
+    } catch (err) {
+      return finalize({
+        name,
+        type: 'document',
+        content: `[PDF: ${name}]`,
+        metadata: {
+          originalSize: size,
+          extractedTokens: 0,
+          isBinary: true,
+          warning:
+            err instanceof Error
+              ? `Failed to extract PDF text: ${err.message}`
+              : 'Failed to extract PDF text.',
+        },
+        importance: 0.3,
+      });
+    }
   }
 
   const text = await file.text().catch(() => '[Binary or unreadable file]');
